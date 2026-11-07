@@ -4,7 +4,7 @@ from time import sleep
 import queue
 import threading
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from main import check_pmdb_token, sync_lists, sync_resume_points, sync_movie_watch_history, sync_show_watch_history, sync_dropped_shows, sync_watchlist, build_sync_context, version
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Cookie, Response, status, Request
@@ -18,6 +18,17 @@ from contextlib import asynccontextmanager
 import asyncio
 import gc
 import ctypes
+from dotenv import load_dotenv
+import secrets
+from altcha import (
+    Challenge,
+    Payload,
+    create_challenge,
+    verify_solution,
+)
+from cachetools import TTLCache
+
+load_dotenv()
 
 # Define SIGTERM handler
 shutdown_requested = threading.Event()
@@ -42,6 +53,26 @@ load_dotenv()
 running_jobs = []  # List to keep track of running jobs and their event queues
 jobs_lock = threading.Lock()  # Lock to synchronize access to the running_jobs list
 server_start_time = datetime.now()
+HMAC_SECRET = os.environ.get("HMAC_SECRET", "change-me-to-use-altcha")
+HMAC_KEY_SECRET = os.environ.get("HMAC_KEY_SECRET", "change-me-to-use-altcha")
+
+use_altcha = HMAC_SECRET != "change-me-to-use-altcha" and HMAC_KEY_SECRET != "change-me-to-use-altcha"
+# use_altcha = False
+usedSignatures = None
+signatureLock = threading.Lock()  # Lock to synchronize access to the usedSignatures cache
+if use_altcha:
+    # Keep track of used challenge signatures to prevent replay attacks.
+    usedSignatures = TTLCache(maxsize=10000, ttl=300)  # up to 10,000 items; expire after 5 min
+
+def new_challenge() -> Challenge:
+    return create_challenge(
+        algorithm="PBKDF2/SHA-256",
+        cost=5000,
+        counter=secrets.randbelow(8000),
+        hmac_secret=HMAC_SECRET,
+        hmac_key_secret=HMAC_KEY_SECRET,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5)
+    )
 
 def create_event_queue() -> queue.Queue:
     return queue.Queue(maxsize=500)
@@ -88,6 +119,22 @@ def add_job(job_id: str, event_queue: queue.Queue, pmdb_api_key: str) -> None:
 
     with jobs_lock:
         running_jobs.append({"job_id": job_id, "event_queue": event_queue, "pmdb_api_key": pmdb_api_key})
+
+def check_signature(signature: str) -> bool:
+    global usedSignatures
+
+    if signature is None or len(signature) != 64:
+        return True  # Treat None as already used to prevent bypassing the check
+
+    with signatureLock:
+        return usedSignatures.get(signature, False)
+
+def claim_signature(signature: str) -> bool:
+    with signatureLock:
+        if usedSignatures.get(signature, False):
+            return False
+        usedSignatures[signature] = True
+        return True
     
 def search_running_jobs(pmdb_api_key: str) -> list:
     global running_jobs
@@ -134,6 +181,7 @@ class sync_options(BaseModel):
 class server_status(BaseModel):
     status: str
     version: str
+    altcha_enabled: bool
     server_time: str
     server_uptime_seconds: float
 
@@ -143,8 +191,60 @@ class server_status(BaseModel):
                 {
                     "status": "ok",
                     "version": "1.0.0",
+                    "altcha_enabled": True,
                     "server_time": "2026-04-13T13:19:44.808877",
                     "server_uptime_seconds": 272.221156,
+                }
+            ]
+        }
+    }
+
+class altcha_parameters(BaseModel):
+    algorithm: str
+    cost: int
+    keyLength: int
+    keyPrefix: str
+    nonce: str
+    salt: str
+    keySignature: str
+    expiresAt: int
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "algorithm": "PBKDF2/SHA-512",
+                    "cost": 5000,
+                    "keyLength": 32,
+                    "keyPrefix": "013d5c6dddaffcddd08f0289115e4696",
+                    "nonce": "2e9401da78961a6cc8ed155f21150a6b",
+                    "salt": "eca92ad3b401037513a4d4be6543b753",
+                    "keySignature": "f5ad9803ea9379092c7aa1a41b8a2f8e8dad932ecea0e27dbb4638b0e478c25b",
+                    "expiresAt": 1791494153
+                }
+            ]
+        }
+    }
+
+class altcha_challange(BaseModel):
+    parameters: altcha_parameters
+    signature: str
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "parameters": {
+                        "algorithm": "PBKDF2/SHA-512",
+                        "cost": 5000,
+                        "keyLength": 32,
+                        "keyPrefix": "013d5c6dddaffcddd08f0289115e4696",
+                        "nonce": "2e9401da78961a6cc8ed155f21150a6b",
+                        "salt": "eca92ad3b401037513a4d4be6543b753",
+                        "keySignature": "f5ad9803ea9379092c7aa1a41b8a2f8e8dad932ecea0e27dbb4638b0e478c25b",
+                        "expiresAt": 1791494153
+                    },
+                    "signature": "61ec0543a1a406a952362d3059bab55b2ed7a4ae6177a570e803e4484222d3f8"
                 }
             ]
         }
@@ -179,6 +279,7 @@ def get_server_status() -> server_status:
     returnDict = {
         "status": "ok",
         "version": version,
+        "altcha_enabled": use_altcha,
         "server_time": datetime.now().isoformat(),
         "server_uptime_seconds": (datetime.now() - server_start_time).total_seconds()
     }
@@ -305,9 +406,59 @@ def create_sync_job_dummy() -> tuple[str, queue.Queue, threading.Thread]:
     return job_id, event_queue, thread
 
 @app.post("/migrate")
-def request_data_migration(sync_options: sync_options, response: Response, pmdb_auth: str | None = Cookie(default=None)) -> dict:
+def request_data_migration(sync_options: sync_options, response: Response, altcha: str | None = Header(default=None), pmdb_auth: str | None = Cookie(default=None)) -> dict:
     if shutdown_requested.is_set():
         raise HTTPException(status_code=503, detail="Server is shutting down; new migrations are disabled")
+
+    if use_altcha:
+        # Verify the Altcha challenge solution provided in the request
+        if not altcha:
+            raise HTTPException(status_code=400, detail="Altcha challenge solution is required")
+
+        decoded_payload = None
+        try:
+            decoded_payload = json.loads(base64.b64decode(altcha).decode())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid altcha payload")
+
+        #print(f"Received Altcha payload: {decoded_payload}")
+
+        sig = decoded_payload.get("challenge", {}).get("signature", None)
+        if check_signature(sig):
+            raise HTTPException(status_code=400, detail="Duplicate altcha challenge signature") from None
+
+        if "solution" in decoded_payload:
+            try:
+                payload = Payload.from_dict(decoded_payload)
+                result = verify_solution(
+                    payload,
+                    HMAC_SECRET,
+                    hmac_key_secret=HMAC_KEY_SECRET,
+                )
+            except (TypeError, ValueError, KeyError):
+                raise HTTPException(status_code=400, detail="Invalid altcha payload")
+
+            #print(f"ALTCHA server signature verification result: {result.__dict__}")
+            if not result.verified:
+                reason = (
+                    "expired"
+                    if result.expired
+                    else "invalid signature"
+                    if result.invalid_signature
+                    else "invalid solution"
+                )
+                raise HTTPException(status_code=400, detail=f"ALTCHA verification failed: {reason}")
+
+            # Mark the signature as used while also checking for duplicates to prevent replay attacks
+            if not claim_signature(sig):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Duplicate altcha challenge signature",
+                )
+
+            #return {"altcha": result.__dict__}
+        else:
+            raise HTTPException(status_code=400, detail="Invalid altcha payload structure")
 
     if not pmdb_auth:
         raise HTTPException(status_code=401, detail="Not authenticated with PMDB")
@@ -386,6 +537,15 @@ def migrate_job_events(job_id: str, request: Request, pmdb_auth: str | None = Co
         raise HTTPException(status_code=401, detail="Not authenticated with PMDB")
     
     return stream_sync_job(job_id, pmdb_api_key, request)
+
+@app.get("/challenge")
+def get_challenge() -> altcha_challange:
+    if not use_altcha:
+        raise HTTPException(status_code=503, detail="Altcha is not enabled on this server")
+
+    challenge = new_challenge()
+    data = challenge.to_dict()
+    return data
 
 # This mounts the "static" directory to serve static files (like the callback HTML page) at the root URL.
 # `html=True` makes `/` resolve to `static/index.html` automatically.

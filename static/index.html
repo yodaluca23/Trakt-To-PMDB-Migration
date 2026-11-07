@@ -6,6 +6,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Trakt Migration</title>
     <link rel="stylesheet" href="/main.css" />
+    <script async defer src="/dist/altcha.min.js"
+        type="module"></script>
 </head>
 
 <meta charset="utf-8"> <!-- make sure the script is parsed in UTF-8 -->
@@ -63,7 +65,8 @@
         <input type="checkbox" id="sync_movie_resume_points_choice" name="sync_options" value="true" />
         <label for="sync_movie_resume_points_choice">
             Sync Movie Progress/Resume Points</label><br /><br />
-        <input type="button" id="sync-submit" value="Submit" />
+        <input type="submit" id="sync-submit" value="Submit" />
+        <altcha-widget id="altcha-widget"></altcha-widget>
     </form>
 
     <div class="progress-dots">
@@ -223,7 +226,7 @@
             if (!collectedData) {
                 return false; // Stop the function if no valid Trakt data is available
             }
-            
+
             const sync_lists_choice = document.getElementById("sync_lists_choice");
 
             const lists = collectedData['lists-lists'] || [];
@@ -590,12 +593,19 @@
         const syncForm = document.getElementById("sync-form");
         const syncSubmitButton = document.getElementById("sync-submit");
 
-        // Explicitly block native form submit so checked boxes are never appended to the URL.
-        syncForm.addEventListener("submit", (event) => {
-            event.preventDefault();
+        const widget = document.querySelector('altcha-widget');
+        var altchaPayload = null;
+        widget.addEventListener('statechange', (ev) => {
+            // See enum State above
+            // console.log('state:', ev.detail);
+            altchaPayload = ev.detail.payload;
         });
 
-        syncSubmitButton.addEventListener("click", async () => {
+        // Use the form's native submit event for migrations so Altcha can intercept it when configured.
+        syncForm.addEventListener("submit", async (event) => {
+            // Prevent the browser navigation but allow Altcha or other listeners to process the submit
+            event.preventDefault();
+
             // Build an object where each checkbox id maps to its checked state.
             const syncOptions = Array.from(
                 document.querySelectorAll("input[name='sync_options']"),
@@ -603,6 +613,7 @@
                 options[checkbox.id] = checkbox.checked;
                 return options;
             }, {});
+
             let collectedData = await traktDataHandler();
             if (!collectedData) {
                 return; // Stop the sync process if no valid Trakt data is available
@@ -615,6 +626,7 @@
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
+                    "altcha": altchaPayload || "",
                 },
                 body: syncJson,
             })
@@ -699,6 +711,25 @@
                     }
                 }
 
+                const altchaWidget = document.getElementById("altcha-widget");
+                if (data.altcha_enabled) {
+                    console.log("Altcha is enabled on the server. Injecting Altcha challenge into the page.");
+                    // Inject the Altcha challenge into the page
+                    const altchaConfig = {
+                        "challenge": location.origin + "/challenge",
+                        "display": "floating",
+                        "type": "native",
+                        "hideFooter": true,
+                        "auto": "onsubmit",
+                        "workers": 8
+                    }
+                    altchaWidget.setAttribute("configuration", JSON.stringify(altchaConfig));
+
+                } else {
+                    console.log("Altcha is not enabled on the server.");
+                    // Completely remove the Altcha widget from the page if it's not enabled on the server.
+                    altchaWidget.remove();
+                }
 
             })
             .catch((error) => {

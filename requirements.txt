@@ -1,7 +1,9 @@
+altcha==2.3.0
 annotated-doc==0.0.4
 annotated-types==0.7.0
 anyio==4.13.0
-certifi==2026.2.25
+cachetools==7.2.1
+certifi>=2026.10.23
 cffi==2.0.0
 charset-normalizer==3.4.7
 click==8.3.2
@@ -44,5 +46,6 @@ typing-inspection==0.4.2
 typing_extensions==4.15.0
 urllib3==2.6.3
 uvicorn==0.44.0
+uvloop==0.22.1
 watchfiles==1.1.1
 websockets==16.0
